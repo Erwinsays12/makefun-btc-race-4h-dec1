@@ -18,13 +18,14 @@
 //     of times, and the entry still clears the dev gate with a wide
 //     margin (backtest net PnL +$24.06, max drawdown 3.4%).
 //   - The race window is only 240 bars and needs at least 20 filled
-//     trades, so from bar 160 on, if fewer than 24 orders have been sent,
-//     the bot force-trades the sleeve every 3 bars until 24 orders are
-//     sent. That guarantees the guardrail with margin (every 240-bar
-//     slice of the dev window ends with 24-28 trades) while the forced
-//     trades cost only ~$0.15 each in fees/slippage/impact on a $150
-//     sleeve. After bar 240 the bot simply holds: the race window is 240
-//     bars, and the dev window's later bars are where the trend lives.
+//     trades, so from bar 160 on, if fewer than 24 orders have been sent
+//     and filled, the bot force-trades the sleeve every 3 bars until 24
+//     orders are filled or in flight. The count reads the fills the
+//     harness reports back (not the orders merely sent), so a rejected
+//     order never counts toward the guardrail and is replaced by another
+//     forced trade instead of silently leaving the entry short. After
+//     bar 240 the bot simply holds: the race window is 240 bars, and the
+//     dev window's later bars are where the trend lives.
 //   - Every decision is driven by the account state the harness reports
 //     (cash and position), never by the orders the bot merely sent, so a
 //     rejected order is retried on the next batch instead of corrupting
@@ -70,12 +71,25 @@ let barIdx = 0;
 const closes: bigint[] = [];
 /** The core quantity, fixed once the ladder ends; null while laddering. */
 let coreQty: bigint | null = null;
-/** Orders sent so far (ladder buys included); the safety top-up reads it. */
-let ordersSent = 0;
+/** Orders sent so far (ladder buys included). */
+let sentOrders = 0;
+/** Orders the harness reported back as filled or rejected (its own closes excluded). */
+let resolvedOrders = 0;
+/** Orders the harness reported back as filled (its own closes excluded). */
+let filledOrders = 0;
 
 await runBars({
   onBatch(state: BarsState, batch) {
     const bars = batch.bars.filter((b) => b.symbol === SYMBOL);
+    // Count what the harness did with the orders sent on earlier batches:
+    // a rejected order frees its slot again, a filled one counts toward
+    // the guardrail. The replay's own closes (client ids starting with
+    // '_') are not ours and are left out.
+    for (const f of batch.fills) {
+      if (f.client_id.startsWith('_')) continue;
+      resolvedOrders++;
+      if (f.status === 'filled') filledOrders++;
+    }
     // A warm-up batch cannot trade, and without a CBBTC bar there is nothing to price.
     if (state.warmingUp || bars.length === 0) return [];
     barIdx++;
@@ -92,7 +106,7 @@ await runBars({
     if (coreQty === null) {
       if (barIdx <= LADDER_BARS && cash >= minNotional) {
         const amount = cash < SLICE ? cash : SLICE;
-        ordersSent++;
+        sentOrders++;
         const buy: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: amount, max_slippage_bps: BUY_SLIPPAGE_BPS };
         return [buy];
       }
@@ -103,7 +117,7 @@ await runBars({
     // Flat after the ladder (every ladder buy was rejected): buy all cash once.
     if (qty === 0n) {
       if (cash >= minNotional) {
-        ordersSent++;
+        sentOrders++;
         const buy: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: cash, max_slippage_bps: BUY_SLIPPAGE_BPS };
         coreQty = null;
         return [buy];
@@ -117,7 +131,10 @@ await runBars({
     // The 5-bar return in bps, from the closes seen so far (0 until 6 are in).
     const chg5Bps = closes.length === 6 ? ((closes[5] - closes[0]) * 10_000n) / closes[0] : 0n;
     // Safety top-up: keep the race window above the 20-trade guardrail.
-    const forced = barIdx >= SAFETY_FROM && ordersSent < SAFETY_TARGET && barIdx % SAFETY_EVERY === 0;
+    // Filled plus still in flight: a rejected order counts for neither,
+    // so the top-up keeps going until 24 orders are filled or in flight.
+    const inFlight = sentOrders - resolvedOrders;
+    const forced = barIdx >= SAFETY_FROM && filledOrders + inFlight < SAFETY_TARGET && barIdx % SAFETY_EVERY === 0;
     // Cash on hand means the sleeve is out (the ladder left none behind).
     const sleeveOut = cash >= minNotional;
 
@@ -126,7 +143,7 @@ await runBars({
       if (sleeveQty > 0n) {
         const sleeveValue = state.value(SYMBOL, sleeveQty);
         if (sleeveValue >= MIN_SLEEVE_VALUE && (forced || chg5Bps > UP_BPS)) {
-          ordersSent++;
+          sentOrders++;
           const sell: SellInput = { side: 'sell', symbol: SYMBOL, qty: sleeveQty, max_slippage_bps: SELL_SLIPPAGE_BPS };
           return [sell];
         }
@@ -136,7 +153,7 @@ await runBars({
 
     // The sleeve is out: buy it back with all the cash, on a dip or forced.
     if (forced || chg5Bps < DOWN_BPS) {
-      ordersSent++;
+      sentOrders++;
       const buy: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: cash, max_slippage_bps: BUY_SLIPPAGE_BPS };
       return [buy];
     }
